@@ -1,0 +1,6 @@
+{
+  "name": "Saathi AI Assistant",
+  "description": "Your 6 Futuristic Indian AI Companions with real-time Hinglish chat, expressive TTS voice, multimodal image vision, and customizable themes.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
