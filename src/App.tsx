@@ -11,6 +11,7 @@ import { MessageList } from './components/MessageList.tsx';
 import { OnboardingView } from './components/OnboardingView.tsx';
 import { SettingsDrawer } from './components/SettingsDrawer.tsx';
 import { VoiceCallOverlay } from './components/VoiceCallOverlay.tsx';
+import { VoiceCallUnavailableModal } from './components/VoiceCallUnavailableModal.tsx';
 import {
   getCompanionById,
   type CompanionId,
@@ -26,9 +27,22 @@ import type {
   ChatImageAttachment,
   ChatMessage,
   GroupChatRecord,
+  RuntimeCapabilities,
   SaathiGameType,
   UserProfile,
 } from './types/chat.ts';
+import { readJsonSafe } from './utils/http.ts';
+import {
+  clearAllLocalSaathiData,
+  createDefaultLocalGroupChat,
+  deleteLocalCompanionThread,
+  loadLocalGroupChat,
+  loadLocalHistories,
+  loadLocalProfile,
+  saveLocalCompanionThread,
+  saveLocalGroupChat,
+  saveLocalProfile,
+} from './utils/localFallback.ts';
 import {
   playCompanionVoice,
   setTtsStateListener,
@@ -73,6 +87,11 @@ export default function App() {
   );
 
   const [sessionLoading, setSessionLoading] = useState(true);
+  const [capabilities, setCapabilities] = useState<RuntimeCapabilities>({
+    runtime: 'node',
+    persistence: 'postgres',
+    liveVoiceCall: true,
+  });
   const [userToken, setUserToken] = useState<string | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const defaultTheme: ThemeId = 'cyberpunk-neon';
@@ -99,6 +118,7 @@ export default function App() {
   const [streamingText, setStreamingText] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [callCompanionId, setCallCompanionId] = useState<CompanionId | null>(null);
+  const [callUnavailableOpen, setCallUnavailableOpen] = useState(false);
   const [ttsMessageId, setTtsMessageId] = useState<string | null>(null);
   const [ttsState, setTtsState] = useState<TtsPlaybackState>('idle');
   const [activeGameByView, setActiveGameByView] = useState<
@@ -161,6 +181,23 @@ export default function App() {
     [userToken],
   );
 
+  const profileContext = useMemo(
+    () =>
+      profile
+        ? {
+            localUserId: profile.localUserId,
+            name: profile.name,
+            gender: profile.gender,
+            language: profile.language,
+            theme: profile.theme,
+            romanticMode: profile.romanticMode,
+            flirtLevels: profile.flirtLevels,
+            autoVoice: profile.autoVoice,
+          }
+        : undefined,
+    [profile],
+  );
+
   const loadWorkspaceData = useCallback(
     async (tokenOverride?: string | null) => {
       setSessionLoading(true);
@@ -171,17 +208,40 @@ export default function App() {
           headers,
         });
 
+        const meData = await readJsonSafe<{
+          user?: UserProfile | null;
+          capabilities?: RuntimeCapabilities;
+          error?: string;
+        }>(meRes, 'Could not load user profile');
+
+        if (meData.capabilities) {
+          setCapabilities(meData.capabilities);
+        }
+
+        if (meData.capabilities?.persistence === 'local') {
+          const localProfile = loadLocalProfile();
+          if (localProfile) {
+            setProfile(localProfile);
+            setHistoriesByCompanion(loadLocalHistories());
+            setGroupChat(loadLocalGroupChat(localProfile.localUserId));
+          } else {
+            setProfile(null);
+            setHistoriesByCompanion({});
+            setGroupChat(createDefaultLocalGroupChat());
+          }
+          return;
+        }
+
         if (meRes.status === 401) {
           setProfile(null);
           setHistoriesByCompanion({});
           setGroupChat(createEmptyGroupChat());
           return;
         }
-        if (!meRes.ok) {
-          throw new Error('Could not load user profile');
+        if (!meRes.ok || !meData.user) {
+          throw new Error(meData.error || 'Could not load user profile');
         }
 
-        const meData = (await meRes.json()) as { user: UserProfile };
         setProfile(meData.user);
 
         const [chatsRes, groupRes] = await Promise.all([
@@ -190,20 +250,20 @@ export default function App() {
         ]);
 
         if (chatsRes.ok) {
-          const chatsData = (await chatsRes.json()) as {
+          const chatsData = await readJsonSafe<{
             histories: ChatHistoryRecord[];
-          };
+          }>(chatsRes, 'Could not load chat history');
           const map: Record<string, ChatHistoryRecord> = {};
-          for (const h of chatsData.histories) {
+          for (const h of chatsData.histories ?? []) {
             map[h.companionId] = h;
           }
           setHistoriesByCompanion(map);
         }
 
         if (groupRes.ok) {
-          const groupData = (await groupRes.json()) as {
+          const groupData = await readJsonSafe<{
             groupChat: GroupChatRecord;
-          };
+          }>(groupRes, 'Could not load group chat');
           setGroupChat(groupData.groupChat);
         } else {
           setGroupChat(createEmptyGroupChat(meData.user.localUserId));
@@ -239,22 +299,39 @@ export default function App() {
         body: JSON.stringify(payload),
       });
 
-      const data = (await res.json()) as {
+      const data = await readJsonSafe<{
         user?: UserProfile;
         userToken?: string;
+        capabilities?: RuntimeCapabilities;
         error?: string;
-      };
+      }>(res, 'Could not start onboarding session');
+
       if (!res.ok || !data.user || !data.userToken) {
         throw new Error(data.error || 'Could not start onboarding session');
+      }
+
+      if (data.capabilities) {
+        setCapabilities(data.capabilities);
+      }
+      const nextPersistence =
+        data.capabilities?.persistence ?? capabilities.persistence;
+
+      if (nextPersistence === 'local') {
+        clearAllLocalSaathiData();
+        saveLocalProfile(data.user);
+        const freshGroup = createDefaultLocalGroupChat(data.user.localUserId);
+        saveLocalGroupChat(freshGroup);
+        setGroupChat(freshGroup);
+      } else {
+        setGroupChat(createEmptyGroupChat(data.user.localUserId));
       }
 
       setUserToken(data.userToken);
       setProfile(data.user);
       setHistoriesByCompanion({});
-      setGroupChat(createEmptyGroupChat(data.user.localUserId));
       toast.success(`Welcome, ${data.user.name}!`);
     },
-    [],
+    [capabilities.persistence],
   );
 
   const handleResetProfile = useCallback(async () => {
@@ -264,6 +341,7 @@ export default function App() {
         credentials: 'include',
         headers: { 'X-Requested-With': 'SaathiClient' },
       });
+      clearAllLocalSaathiData();
       stopVoice();
       setUserToken(null);
       setProfile(null);
@@ -280,9 +358,18 @@ export default function App() {
     }
   }, []);
 
-  // 400ms Debounced Cloud Auto-Persistence for 1-on-1 threads
+  // 400ms Debounced Cloud Auto-Persistence (or immediate localStorage write) for 1-on-1 threads
   const schedulePersistCompanionThread = useCallback(
     (companionId: CompanionId, nextMessages: ChatMessage[]) => {
+      if (capabilities.persistence === 'local') {
+        saveLocalCompanionThread(
+          profile?.localUserId ?? 'local_dost',
+          companionId,
+          nextMessages,
+        );
+        return;
+      }
+
       const existingTimer = debounceTimersRef.current[companionId];
       if (existingTimer) {
         window.clearTimeout(existingTimer);
@@ -300,6 +387,7 @@ export default function App() {
             body: JSON.stringify({
               title,
               messages: nextMessages,
+              profileContext,
             }),
           });
         } catch {
@@ -307,12 +395,17 @@ export default function App() {
         }
       }, 400);
     },
-    [buildRequestHeaders],
+    [buildRequestHeaders, capabilities.persistence, profile?.localUserId, profileContext],
   );
 
-  // 400ms Debounced Cloud Auto-Persistence for Saathi Squad Group Chat
+  // 400ms Debounced Cloud Auto-Persistence (or immediate localStorage write) for Saathi Squad Group Chat
   const schedulePersistGroupChat = useCallback(
     (nextGroup: GroupChatRecord) => {
+      if (capabilities.persistence === 'local') {
+        saveLocalGroupChat(nextGroup);
+        return;
+      }
+
       if (groupDebounceTimerRef.current) {
         window.clearTimeout(groupDebounceTimerRef.current);
       }
@@ -326,6 +419,7 @@ export default function App() {
               title: nextGroup.title,
               memberIds: nextGroup.memberIds,
               messages: nextGroup.messages,
+              profileContext,
             }),
           });
         } catch {
@@ -333,7 +427,7 @@ export default function App() {
         }
       }, 400);
     },
-    [buildRequestHeaders],
+    [buildRequestHeaders, capabilities.persistence, profileContext],
   );
 
   const handleUpdateProfile = useCallback(
@@ -346,9 +440,20 @@ export default function App() {
       autoVoice?: boolean;
     }) => {
       const previous = profile;
-      if (profile) {
-        setProfile({ ...profile, ...updates });
+      const optimisticProfile = profile
+        ? { ...profile, ...updates, lastActive: new Date().toISOString() }
+        : null;
+      if (optimisticProfile) {
+        setProfile(optimisticProfile);
       }
+
+      if (capabilities.persistence === 'local') {
+        if (optimisticProfile) {
+          saveLocalProfile(optimisticProfile);
+        }
+        return;
+      }
+
       try {
         const res = await fetch('/api/me', {
           method: 'PATCH',
@@ -356,15 +461,20 @@ export default function App() {
           headers: buildRequestHeaders(undefined, true),
           body: JSON.stringify(updates),
         });
-        if (!res.ok) throw new Error('Update failed');
-        const data = (await res.json()) as { user: UserProfile };
+        const data = await readJsonSafe<{ user?: UserProfile; error?: string }>(
+          res,
+          'Failed to save settings',
+        );
+        if (!res.ok || !data.user) {
+          throw new Error(data.error || 'Update failed');
+        }
         setProfile(data.user);
       } catch {
         setProfile(previous);
         toast.error('Failed to save settings');
       }
     },
-    [profile, buildRequestHeaders],
+    [profile, buildRequestHeaders, capabilities.persistence],
   );
 
   const handlePlayVoice = useCallback(
@@ -448,6 +558,7 @@ export default function App() {
               memberIds: groupChat.memberIds,
               message: text,
               images: images.map((img) => img.dataUrl),
+              profileContext,
               history: currentMessages.slice(-16).map((m) => ({
                 role: m.role,
                 companionId: m.companionId,
@@ -456,11 +567,11 @@ export default function App() {
             }),
           });
 
-          const data = (await res.json()) as {
+          const data = await readJsonSafe<{
             replies?: Array<{ companionId: CompanionId; content: string }>;
             complaintLogged?: boolean;
             error?: string;
-          };
+          }>(res, 'Squad could not reply');
 
           if (!res.ok || !data.replies || data.replies.length === 0) {
             throw new Error(data.error || 'Squad could not reply');
@@ -545,6 +656,7 @@ export default function App() {
             companionId,
             message: text,
             images: images.map((img) => img.dataUrl),
+            profileContext,
             history: currentMessages.slice(-18).map((m) => ({
               role: m.role,
               content: m.content,
@@ -555,10 +667,15 @@ export default function App() {
         if (!res.ok) {
           let errText = 'Companion could not reply';
           try {
-            const errJson = (await res.json()) as { error?: string };
+            const errJson = await readJsonSafe<{ error?: string }>(
+              res,
+              'Companion could not reply',
+            );
             if (errJson.error) errText = errJson.error;
-          } catch {
-            // Non-JSON error body
+          } catch (parseErr: unknown) {
+            if (parseErr instanceof Error && parseErr.message) {
+              errText = parseErr.message;
+            }
           }
           throw new Error(errText);
         }
@@ -649,6 +766,7 @@ export default function App() {
       groupChat,
       historiesByCompanion,
       profile,
+      profileContext,
       buildRequestHeaders,
       schedulePersistCompanionThread,
       schedulePersistGroupChat,
@@ -671,12 +789,15 @@ export default function App() {
           method: 'POST',
           credentials: 'include',
           headers: buildRequestHeaders(undefined, true),
-          body: JSON.stringify({ audioDataUrl: audio.dataUrl }),
+          body: JSON.stringify({
+            audioDataUrl: audio.dataUrl,
+            profileContext,
+          }),
         });
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           transcript?: string;
           error?: string;
-        };
+        }>(res, 'Could not process voice note');
         if (!res.ok || !data.transcript) {
           throw new Error(data.error || 'Could not process voice note');
         }
@@ -692,7 +813,7 @@ export default function App() {
         setSending(false);
       }
     },
-    [buildRequestHeaders, sendChatTurn],
+    [buildRequestHeaders, profileContext, sendChatTurn],
   );
 
   const runGameTurn = useCallback(
@@ -721,6 +842,7 @@ export default function App() {
             score: params.score,
             totalQuestions: params.totalQuestions,
             userAction: params.userAction,
+            profileContext,
             history: params.historySnapshot.slice(-10).map((m) => ({
               role: m.role,
               companionId: m.companionId,
@@ -729,12 +851,12 @@ export default function App() {
           }),
         });
 
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           companionId?: CompanionId;
           content?: string;
           gameMeta?: ChatGameMeta;
           error?: string;
-        };
+        }>(res, 'Could not run game turn');
         if (!res.ok || !data.content || !data.gameMeta) {
           throw new Error(data.error || 'Could not run game turn');
         }
@@ -795,6 +917,7 @@ export default function App() {
       buildRequestHeaders,
       groupChat.memberIds,
       profile?.localUserId,
+      profileContext,
       schedulePersistCompanionThread,
       schedulePersistGroupChat,
     ],
@@ -983,29 +1106,42 @@ export default function App() {
   const handleClearCurrentChat = useCallback(async () => {
     try {
       if (activeView === 'group') {
-        const res = await fetch('/api/group-chat', {
-          method: 'DELETE',
-          credentials: 'include',
-          headers: buildRequestHeaders(undefined, false),
+        if (capabilities.persistence !== 'local') {
+          const res = await fetch('/api/group-chat', {
+            method: 'DELETE',
+            credentials: 'include',
+            headers: buildRequestHeaders(undefined, false),
+          });
+          if (!res.ok) throw new Error('Delete failed');
+        }
+        setGroupChat((prev) => {
+          const nextGroup: GroupChatRecord = {
+            ...prev,
+            messages: [],
+            updatedAt: new Date().toISOString(),
+          };
+          if (capabilities.persistence === 'local') {
+            saveLocalGroupChat(nextGroup);
+          }
+          return nextGroup;
         });
-        if (!res.ok) throw new Error('Delete failed');
-        setGroupChat((prev) => ({
-          ...prev,
-          messages: [],
-          updatedAt: new Date().toISOString(),
-        }));
         setActiveGameByView((prev) => ({ ...prev, group: null }));
         stopVoice();
         toast.success('Cleared Saathi Squad chat');
         return;
       }
 
-      const res = await fetch(`/api/chats/${activeView}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        headers: buildRequestHeaders(undefined, false),
-      });
-      if (!res.ok) throw new Error('Delete failed');
+      if (capabilities.persistence === 'local') {
+        deleteLocalCompanionThread(activeView);
+      } else {
+        const res = await fetch(`/api/chats/${activeView}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: buildRequestHeaders(undefined, false),
+        });
+        if (!res.ok) throw new Error('Delete failed');
+      }
+
       setHistoriesByCompanion((prev) => {
         const next = { ...prev };
         delete next[activeView];
@@ -1017,7 +1153,7 @@ export default function App() {
     } catch {
       toast.error('Failed to clear chat history');
     }
-  }, [activeView, buildRequestHeaders]);
+  }, [activeView, buildRequestHeaders, capabilities.persistence]);
 
   const isGroupMode = activeView === 'group';
   const activeMessages = useMemo(
@@ -1125,6 +1261,7 @@ export default function App() {
           companion={activeCompanion}
           groupMembers={groupMembers}
           isPowerOn={isPowerOn}
+          liveVoiceCallSupported={capabilities.liveVoiceCall}
           onTogglePower={() => {
             if (isGroupMode) return;
             const targetId = activeView;
@@ -1141,6 +1278,11 @@ export default function App() {
           }}
           onStartVoiceCall={() => {
             if (isGroupMode) return;
+            if (!capabilities.liveVoiceCall) {
+              stopVoice();
+              setCallUnavailableOpen(true);
+              return;
+            }
             if (!isPowerOn) {
               toast.info(
                 `Turn ${activeCompanion.name} ON first to start a voice call.`,
@@ -1245,6 +1387,12 @@ export default function App() {
           onClose={() => setCallCompanionId(null)}
         />
       ) : null}
+
+      <VoiceCallUnavailableModal
+        open={callUnavailableOpen}
+        companionName={activeCompanion.name}
+        onClose={() => setCallUnavailableOpen(false)}
+      />
     </div>
   );
 }

@@ -1,17 +1,106 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { ensureDatabaseSchema, isDatabaseConfigured } from '../db/index.ts';
 import { getAppUserByLocalId } from '../db/queries.ts';
+import {
+  COMPANION_MAP,
+  DEFAULT_FLIRT_LEVELS,
+  type CompanionId,
+  type FlirtLevel,
+  type FlirtLevelsMap,
+  type SupportedLanguage,
+  type UserGender,
+} from '../lib/personas.ts';
+import { THEME_MAP, type ThemeId } from '../lib/themes.ts';
+
+export interface ActiveSessionUser {
+  id: number;
+  localUserId: string;
+  name: string;
+  gender: string;
+  language: string;
+  theme: string;
+  romanticMode: boolean;
+  flirtLevels: FlirtLevelsMap;
+  autoVoice: boolean;
+  lastActive: Date | string;
+  createdAt: Date | string;
+}
 
 export interface SessionRequest extends Request {
-  appUser?: NonNullable<Awaited<ReturnType<typeof getAppUserByLocalId>>>;
+  appUser?: ActiveSessionUser;
 }
 
 export const USER_COOKIE_NAME = 'saathi_session';
 
-const SESSION_SIGNING_KEY =
-  process.env.ADMIN_SECRET_KEY && process.env.ADMIN_SECRET_KEY.length > 0
-    ? crypto.createHash('sha256').update(process.env.ADMIN_SECRET_KEY).digest()
-    : crypto.randomBytes(32);
+const VALID_GENDERS = new Set<string>(['male', 'female', 'other']);
+const VALID_LANGUAGES = new Set<string>(['hinglish', 'hindi', 'english', 'punjabi']);
+const VALID_THEMES = new Set<string>(Object.keys(THEME_MAP));
+const VALID_FLIRT_LEVELS = new Set<string>(['off', 'subtle', 'playful', 'warm']);
+
+const envSigningSecret =
+  process.env.SESSION_SECRET?.trim() ||
+  process.env.ADMIN_SECRET_KEY?.trim() ||
+  '';
+
+const SESSION_SIGNING_KEY = envSigningSecret
+  ? crypto.createHash('sha256').update(envSigningSecret).digest()
+  : crypto.randomBytes(32);
+
+export function sanitizeProfileContext(
+  raw: unknown,
+  fallbackLocalUserId = 'local_dost',
+): ActiveSessionUser {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const name =
+    typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim().slice(0, 60)
+      : 'Dost';
+  const localUserId =
+    typeof obj.localUserId === 'string' && obj.localUserId.trim()
+      ? obj.localUserId.trim().slice(0, 64)
+      : fallbackLocalUserId;
+  const gender: UserGender =
+    typeof obj.gender === 'string' && VALID_GENDERS.has(obj.gender)
+      ? (obj.gender as UserGender)
+      : 'male';
+  const language: SupportedLanguage =
+    typeof obj.language === 'string' && VALID_LANGUAGES.has(obj.language)
+      ? (obj.language as SupportedLanguage)
+      : 'hinglish';
+  const theme: ThemeId =
+    typeof obj.theme === 'string' && VALID_THEMES.has(obj.theme)
+      ? (obj.theme as ThemeId)
+      : 'cyberpunk-neon';
+  const romanticMode = Boolean(obj.romanticMode);
+  const autoVoice = Boolean(obj.autoVoice);
+
+  const flirtLevels: FlirtLevelsMap = { ...DEFAULT_FLIRT_LEVELS };
+  if (obj.flirtLevels && typeof obj.flirtLevels === 'object') {
+    const fl = obj.flirtLevels as Record<string, unknown>;
+    for (const key of Object.keys(COMPANION_MAP) as CompanionId[]) {
+      const val = fl[key];
+      if (typeof val === 'string' && VALID_FLIRT_LEVELS.has(val)) {
+        flirtLevels[key] = val as FlirtLevel;
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  return {
+    id: 0,
+    localUserId,
+    name,
+    gender,
+    language,
+    theme,
+    romanticMode,
+    flirtLevels,
+    autoVoice,
+    lastActive: now,
+    createdAt: now,
+  };
+}
 
 export function hashPasscode(passcode: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -113,10 +202,13 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
-export function extractUserTokenFromHeaders(headers: {
-  authorization?: string;
-  cookie?: string;
-}, queryToken?: string): string {
+export function extractUserTokenFromHeaders(
+  headers: {
+    authorization?: string;
+    cookie?: string;
+  },
+  queryToken?: string,
+): string {
   const authHeader = headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.slice('Bearer '.length).trim();
@@ -199,13 +291,34 @@ export const requireUserSession = async (
   res: Response,
   next: NextFunction,
 ) => {
-  const authHeader = req.headers.authorization;
-  let token = '';
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice('Bearer '.length).trim();
-  } else {
-    const cookies = parseCookies(req.headers.cookie);
-    token = cookies[USER_COOKIE_NAME] ?? '';
+  const token = extractUserTokenFromHeaders({
+    authorization:
+      typeof req.headers.authorization === 'string'
+        ? req.headers.authorization
+        : undefined,
+    cookie:
+      typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+  });
+
+  if (!isDatabaseConfigured()) {
+    const body = req.body as Record<string, unknown> | undefined;
+    const verifiedId = token ? verifyUserToken(token) : null;
+    const rawContext = body?.profileContext;
+    if (rawContext && typeof rawContext === 'object') {
+      req.appUser = sanitizeProfileContext(
+        rawContext,
+        verifiedId || 'local_dost',
+      );
+      return next();
+    }
+    if (verifiedId) {
+      req.appUser = sanitizeProfileContext(undefined, verifiedId);
+      return next();
+    }
+    // In Zero-DB local-storage fallback mode, allow stateless AI generation
+    // requests with sanitized default context if an edge cold start rotated keys.
+    req.appUser = sanitizeProfileContext(undefined, 'local_dost');
+    return next();
   }
 
   if (!token) {
@@ -218,6 +331,7 @@ export const requireUserSession = async (
   }
 
   try {
+    await ensureDatabaseSchema();
     const appUser = await getAppUserByLocalId(localUserId);
     if (!appUser) {
       return res.status(401).json({ error: 'Profile not found' });

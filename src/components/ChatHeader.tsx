@@ -16,6 +16,7 @@ interface ChatHeaderProps {
   companion: CompanionPersona;
   groupMembers: CompanionPersona[];
   isPowerOn: boolean;
+  liveVoiceCallSupported?: boolean;
   onTogglePower: () => void;
   onStartVoiceCall: () => void;
   onOpenSettings: () => void;
@@ -34,6 +35,7 @@ export function ChatHeader({
   companion,
   groupMembers,
   isPowerOn,
+  liveVoiceCallSupported = true,
   onTogglePower,
   onStartVoiceCall,
   onOpenSettings,
@@ -147,16 +149,21 @@ export function ChatHeader({
                 className="h-10 min-w-[40px] sm:min-w-[44px] px-2 sm:px-2.5 flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: 'var(--saathi-surface-elevated)',
-                  color: isPowerOn ? 'var(--saathi-primary)' : 'var(--saathi-text-muted)',
+                  color:
+                    isPowerOn && liveVoiceCallSupported
+                      ? 'var(--saathi-primary)'
+                      : 'var(--saathi-text-muted)',
                   border: '1px solid var(--saathi-border)',
                   borderRadius: 'var(--saathi-radius)',
                   opacity: isPowerOn ? 1 : 0.55,
                 }}
                 aria-label={`Voice call ${companion.name}`}
                 title={
-                  isPowerOn
-                    ? `Voice call ${companion.name}`
-                    : 'Turn companion ON to start a voice call'
+                  !liveVoiceCallSupported
+                    ? 'Live voice calls unavailable on Vercel serverless'
+                    : isPowerOn
+                      ? `Voice call ${companion.name}`
+                      : 'Turn companion ON to start a voice call'
                 }
               >
                 <Phone className="w-3.5 h-3.5" />

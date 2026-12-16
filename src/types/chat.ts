@@ -104,3 +104,9 @@ export interface ComplaintRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface RuntimeCapabilities {
+  runtime: 'node' | 'vercel';
+  persistence: 'postgres' | 'local';
+  liveVoiceCall: boolean;
+}

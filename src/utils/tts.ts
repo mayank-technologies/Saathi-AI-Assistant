@@ -1,4 +1,5 @@
 import { getCompanionById, type CompanionId } from '../lib/personas.ts';
+import { readJsonSafe } from './http.ts';
 
 export type TtsPlaybackState = 'idle' | 'loading' | 'playing';
 
@@ -137,10 +138,10 @@ export async function playCompanionVoice(params: {
         throw new Error('Cloud TTS unavailable');
       }
 
-      const data = (await response.json()) as {
+      const data = await readJsonSafe<{
         audioBase64?: string;
         mimeType?: string;
-      };
+      }>(response, 'Cloud voice synthesis unavailable');
       if (!data.audioBase64) {
         throw new Error('Empty audio payload');
       }

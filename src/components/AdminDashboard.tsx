@@ -34,6 +34,7 @@ import {
   getCalendarDayKey,
   getDateDividerLabel,
 } from '../utils/dateFormat.ts';
+import { readJsonSafe } from '../utils/http.ts';
 import { AvatarImg } from './AvatarImg.tsx';
 
 interface AdminDashboardProps {
@@ -67,6 +68,7 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [adminConfigured, setAdminConfigured] = useState(true);
+  const [databaseConfigured, setDatabaseConfigured] = useState(true);
   const [secretInput, setSecretInput] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
@@ -99,12 +101,19 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
     setStatusLoading(true);
     try {
       const res = await fetch('/api/admin/status');
+      const data = await readJsonSafe<{
+        configured?: boolean;
+        databaseConfigured?: boolean;
+        error?: string;
+      }>(res, 'Unable to verify admin status');
       if (res.ok) {
-        const data = (await res.json()) as { configured: boolean };
-        setAdminConfigured(data.configured);
+        setAdminConfigured(Boolean(data.configured));
+        setDatabaseConfigured(data.databaseConfigured !== false);
+      } else if (data.error) {
+        toast.error(data.error);
       }
-    } catch {
-      toast.error('Unable to verify admin status');
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Unable to verify admin status');
     } finally {
       setStatusLoading(false);
     }
@@ -130,7 +139,7 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
       if (!res.ok) {
         throw new Error('Failed to load users');
       }
-      const data = (await res.json()) as { users: AdminUserRow[] };
+      const data = await readJsonSafe<{ users: AdminUserRow[] }>(res, 'Failed to load users');
       setUsers(data.users);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to load users';
@@ -156,7 +165,10 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
       if (!res.ok) {
         throw new Error('Failed to load complaints');
       }
-      const data = (await res.json()) as { complaints: ComplaintRecord[] };
+      const data = await readJsonSafe<{ complaints: ComplaintRecord[] }>(
+        res,
+        'Failed to load complaints',
+      );
       setComplaints(data.complaints);
     } catch (err: unknown) {
       const msg =
@@ -181,7 +193,10 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
         },
         body: JSON.stringify({ secretKey: secretInput.trim() }),
       });
-      const data = (await res.json()) as { adminToken?: string; error?: string };
+      const data = await readJsonSafe<{ adminToken?: string; error?: string }>(
+        res,
+        'Verification failed',
+      );
       if (!res.ok || !data.adminToken) {
         throw new Error(data.error || 'Verification failed');
       }
@@ -292,7 +307,10 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
         },
       });
       if (!res.ok) throw new Error('Failed to load chats');
-      const data = (await res.json()) as { histories: ChatHistoryRecord[] };
+      const data = await readJsonSafe<{ histories: ChatHistoryRecord[] }>(
+        res,
+        'Failed to load chats',
+      );
       setInspectHistories(data.histories);
       if (data.histories.length > 0) {
         setInspectCompanionTab(data.histories[0].companionId);
@@ -315,7 +333,10 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
         },
       });
       if (!res.ok) throw new Error('Export failed');
-      const data = (await res.json()) as { histories: ChatHistoryRecord[] };
+      const data = await readJsonSafe<{ histories: ChatHistoryRecord[] }>(
+        res,
+        'Export failed',
+      );
       const rows: Array<Array<string | number | boolean>> = [
         ['User Name', 'User ID', 'Companion', 'Role', 'Message', 'Timestamp'],
       ];
@@ -563,7 +584,11 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
                 style={{ color: 'var(--saathi-primary)' }}
               />
               <h1 className="font-display text-lg font-semibold">
-                {adminConfigured ? 'Admin Verification' : 'Set Admin Passcode'}
+                {!databaseConfigured
+                  ? 'Database Required for Admin'
+                  : adminConfigured
+                    ? 'Admin Verification'
+                    : 'Set Admin Passcode'}
               </h1>
             </div>
             <button
@@ -577,54 +602,84 @@ export function AdminDashboard({ onBackToChat }: AdminDashboardProps) {
             </button>
           </div>
 
-          <p
-            className="text-xs leading-relaxed"
-            style={{ color: 'var(--saathi-text-muted)' }}
-          >
-            {statusLoading
-              ? 'Checking admin configuration...'
-              : adminConfigured
-                ? 'Enter the ADMIN_SECRET_KEY passcode to access user management, romantic controls, and companion complaints.'
-                : 'No environment ADMIN_SECRET_KEY is configured yet. Create a first-run admin passcode (min 6 characters) to lock this console.'}
-          </p>
+          {!databaseConfigured && !statusLoading ? (
+            <div className="space-y-4">
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--saathi-text-muted)' }}
+              >
+                This deployment is currently running in browser local-storage
+                mode with no Postgres database attached. Multi-user directory
+                records and companion complaint logs require connecting a{' '}
+                <code className="font-mono-tabular">DATABASE_URL</code> or{' '}
+                <code className="font-mono-tabular">POSTGRES_URL</code>{' '}
+                environment variable.
+              </p>
+              <button
+                type="button"
+                onClick={onBackToChat}
+                className="w-full h-11 font-semibold text-sm cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--saathi-primary)',
+                  color: 'var(--saathi-primary-text)',
+                  borderRadius: 'var(--saathi-radius)',
+                }}
+              >
+                Back to Chat
+              </button>
+            </div>
+          ) : (
+            <>
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--saathi-text-muted)' }}
+              >
+                {statusLoading
+                  ? 'Checking admin configuration...'
+                  : adminConfigured
+                    ? 'Enter the ADMIN_SECRET_KEY passcode to access user management, romantic controls, and companion complaints.'
+                    : 'No environment ADMIN_SECRET_KEY is configured yet. Create a first-run admin passcode (min 6 characters) to lock this console.'}
+              </p>
 
-          <form onSubmit={(e) => void handleAdminAuth(e)} className="space-y-4">
-            <input
-              type="password"
-              value={secretInput}
-              onChange={(e) => setSecretInput(e.target.value)}
-              placeholder={
-                adminConfigured
-                  ? 'Enter ADMIN_SECRET_KEY'
-                  : 'Create admin passcode (min 6 chars)'
-              }
-              required
-              minLength={adminConfigured ? 1 : 6}
-              className="w-full h-11 px-3.5 text-sm outline-none"
-              style={{
-                backgroundColor: 'var(--saathi-bg)',
-                color: 'var(--saathi-text)',
-                border: '1px solid var(--saathi-border)',
-                borderRadius: 'var(--saathi-radius)',
-              }}
-            />
-            <button
-              type="submit"
-              disabled={statusLoading || authSubmitting || !secretInput.trim()}
-              className="w-full h-11 font-semibold text-sm cursor-pointer disabled:opacity-50"
-              style={{
-                backgroundColor: 'var(--saathi-primary)',
-                color: 'var(--saathi-primary-text)',
-                borderRadius: 'var(--saathi-radius)',
-              }}
-            >
-              {authSubmitting
-                ? 'Verifying...'
-                : adminConfigured
-                  ? 'Unlock Admin Dashboard'
-                  : 'Claim & Unlock Admin'}
-            </button>
-          </form>
+              <form onSubmit={(e) => void handleAdminAuth(e)} className="space-y-4">
+                <input
+                  type="password"
+                  value={secretInput}
+                  onChange={(e) => setSecretInput(e.target.value)}
+                  placeholder={
+                    adminConfigured
+                      ? 'Enter ADMIN_SECRET_KEY'
+                      : 'Create admin passcode (min 6 chars)'
+                  }
+                  required
+                  minLength={adminConfigured ? 1 : 6}
+                  className="w-full h-11 px-3.5 text-sm outline-none"
+                  style={{
+                    backgroundColor: 'var(--saathi-bg)',
+                    color: 'var(--saathi-text)',
+                    border: '1px solid var(--saathi-border)',
+                    borderRadius: 'var(--saathi-radius)',
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={statusLoading || authSubmitting || !secretInput.trim()}
+                  className="w-full h-11 font-semibold text-sm cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--saathi-primary)',
+                    color: 'var(--saathi-primary-text)',
+                    borderRadius: 'var(--saathi-radius)',
+                  }}
+                >
+                  {authSubmitting
+                    ? 'Verifying...'
+                    : adminConfigured
+                      ? 'Unlock Admin Dashboard'
+                      : 'Claim & Unlock Admin'}
+                </button>
+              </form>
+            </>
+          )}
         </div>
       </div>
     );
