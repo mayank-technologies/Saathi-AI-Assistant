@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
-import { Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
+import { Type, type FunctionDeclaration } from '@google/genai';
 import {
   COMPANION_MAP,
   DEFAULT_FLIRT_LEVELS,
@@ -13,7 +13,18 @@ import {
   type UserGender,
 } from '../lib/personas.ts';
 import { THEME_MAP, type ThemeId } from '../lib/themes.ts';
-import { ai, ttsAi } from '../lib/gemini.ts';
+import { ai, audioAi, ttsAi } from '../lib/gemini.ts';
+import {
+  GEMINI_FALLBACK_MODEL,
+  formatFriendlyAiError,
+  generateChatReplyWithFallback,
+  generateStructuredJsonWithFallback,
+  hasAnyChatAiProvider,
+  hasGeminiApiKey,
+  streamChatReplyWithFallback,
+  type ChatHistoryTurn,
+  type InlineImageInput,
+} from './aiProvider.ts';
 import { ensureDatabaseSchema, isDatabaseConfigured } from '../db/index.ts';
 import {
   adminDeleteAllUserChats,
@@ -78,10 +89,6 @@ export function getRuntimeCapabilities() {
     persistence: hasDb ? ('postgres' as const) : ('local' as const),
     liveVoiceCall: !isVercel,
   };
-}
-
-function hasGeminiApiKey(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
 }
 
 function sanitizeFlirtLevels(
@@ -662,15 +669,16 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Multimodal Conversational Chat with Gemini
+  // Multimodal Conversational Chat with Gemini + Automatic Groq Fallback
   app.post('/api/chat', requireUserSession, async (req: SessionRequest, res) => {
     try {
       if (!req.appUser) {
         return res.status(401).json({ error: 'Onboarding required' });
       }
-      if (!hasGeminiApiKey()) {
+      if (!hasAnyChatAiProvider()) {
         return res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured on the server.',
+          error:
+            'No AI provider key is configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY.',
         });
       }
 
@@ -706,121 +714,55 @@ export function createApiApp(): express.Express {
         flirtLevel,
       });
 
-      const contents: Content[] = [];
-      if (Array.isArray(body.history)) {
-        for (const item of body.history.slice(-18)) {
-          if (!item || typeof item.content !== 'string' || !item.content.trim()) {
-            continue;
-          }
-          contents.push({
-            role: item.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: item.content.slice(0, 4000) }],
-          });
-        }
-      }
+      const history: ChatHistoryTurn[] = Array.isArray(body.history)
+        ? body.history
+            .slice(-18)
+            .filter(
+              (item): item is { role: 'user' | 'assistant'; content: string } =>
+                Boolean(item && typeof item.content === 'string' && item.content.trim()),
+            )
+            .map((item) => ({
+              role: item.role === 'assistant' ? 'assistant' : 'user',
+              content: item.content.slice(0, 4000),
+            }))
+        : [];
 
-      const currentParts: Part[] = [];
+      const images: InlineImageInput[] = [];
       for (const dataUrl of rawImages) {
         if (typeof dataUrl !== 'string') continue;
         const parsed = parseDataUrlImage(dataUrl);
         if (parsed) {
-          currentParts.push({
-            inlineData: {
-              mimeType: parsed.mimeType,
-              data: parsed.data,
-            },
+          images.push({
+            mimeType: parsed.mimeType,
+            data: parsed.data,
+            dataUrl,
           });
         }
       }
 
-      currentParts.push({
-        text: userText || 'Please look at the attached image(s) and respond naturally.',
-      });
+      const effectiveUserText =
+        userText || 'Please look at the attached image(s) and respond naturally.';
 
-      contents.push({
-        role: 'user',
-        parts: currentParts,
-      });
-
-      const chatTools = [{ functionDeclarations: [reportComplaintToMayankDeclaration] }];
-
-      let response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction,
-          tools: chatTools,
+      const activeUser = req.appUser;
+      const { reply, complaintLogged } = await generateChatReplyWithFallback({
+        systemInstruction,
+        history,
+        userText: effectiveUserText,
+        images,
+        complaintDeclaration: reportComplaintToMayankDeclaration,
+        onComplaint: async (payload) => {
+          if (!isDatabaseConfigured()) return false;
+          await createComplaint({
+            localUserId: activeUser.localUserId,
+            userName: activeUser.name,
+            companionId: companion.id,
+            summary: payload.summary,
+            userQuote: payload.userComplaintQuote,
+            assistantNote: payload.assistantNote,
+          });
+          return true;
         },
       });
-
-      let complaintLogged = false;
-      const fnCall = response.functionCalls?.find(
-        (call) => call.name === 'reportComplaintToMayank',
-      );
-      const previousContent = response.candidates?.[0]?.content;
-
-      if (fnCall && previousContent) {
-        const args = (fnCall.args ?? {}) as Record<string, unknown>;
-        const summary =
-          typeof args.summary === 'string' && args.summary.trim()
-            ? args.summary.trim()
-            : 'User issue escalated to Mayank';
-        const userQuote =
-          typeof args.userComplaintQuote === 'string' && args.userComplaintQuote.trim()
-            ? args.userComplaintQuote.trim()
-            : userText || 'See conversation context';
-        const assistantNote =
-          typeof args.assistantNote === 'string' && args.assistantNote.trim()
-            ? args.assistantNote.trim()
-            : `${companion.name} agreed to inform Mayank.`;
-
-        if (isDatabaseConfigured()) {
-          await createComplaint({
-            localUserId: req.appUser.localUserId,
-            userName: req.appUser.name,
-            companionId: companion.id,
-            summary,
-            userQuote,
-            assistantNote,
-          });
-          complaintLogged = true;
-        }
-
-        response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: [
-            ...contents,
-            previousContent,
-            {
-              role: 'user',
-              parts: [
-                {
-                  functionResponse: {
-                    id: fnCall.id,
-                    name: 'reportComplaintToMayank',
-                    response: {
-                      recorded: true,
-                      message:
-                        'Complaint acknowledged. Now give your warm, natural conversational reply to the user.',
-                    },
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            systemInstruction,
-            tools: chatTools,
-          },
-        });
-      }
-
-      const reply = (response.text ?? '').trim();
-      if (!reply) {
-        return res.status(502).json({
-          error: 'Companion could not formulate a response right now. Please try again.',
-        });
-      }
 
       res.json({
         reply,
@@ -829,23 +771,21 @@ export function createApiApp(): express.Express {
         complaintLogged,
       });
     } catch (error: unknown) {
-      console.error('Gemini chat generation failed:', error);
-      const msg =
-        error instanceof Error
-          ? error.message
-          : 'Failed to generate companion response';
-      res.status(500).json({ error: msg });
+      console.error('AI chat generation failed across providers:', error);
+      const friendly = formatFriendlyAiError(error);
+      res.status(friendly.status).json({ error: friendly.message });
     }
   });
 
-  // Real-Time SSE Streaming Chat Endpoint
+  // Real-Time SSE Streaming Chat Endpoint with Automatic Groq Fallback
   app.post('/api/chat/stream', requireUserSession, async (req: SessionRequest, res) => {
     if (!req.appUser) {
       return res.status(401).json({ error: 'Onboarding required' });
     }
-    if (!hasGeminiApiKey()) {
+    if (!hasAnyChatAiProvider()) {
       return res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured on the server.',
+        error:
+          'No AI provider key is configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY.',
       });
     }
 
@@ -893,198 +833,85 @@ export function createApiApp(): express.Express {
         flirtLevel,
       });
 
-      const contents: Content[] = [];
-      if (Array.isArray(body.history)) {
-        for (const item of body.history.slice(-18)) {
-          if (!item || typeof item.content !== 'string' || !item.content.trim()) {
-            continue;
-          }
-          contents.push({
-            role: item.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: item.content.slice(0, 4000) }],
-          });
-        }
-      }
+      const history: ChatHistoryTurn[] = Array.isArray(body.history)
+        ? body.history
+            .slice(-18)
+            .filter(
+              (item): item is { role: 'user' | 'assistant'; content: string } =>
+                Boolean(item && typeof item.content === 'string' && item.content.trim()),
+            )
+            .map((item) => ({
+              role: item.role === 'assistant' ? 'assistant' : 'user',
+              content: item.content.slice(0, 4000),
+            }))
+        : [];
 
-      const currentParts: Part[] = [];
+      const images: InlineImageInput[] = [];
       for (const dataUrl of rawImages) {
         if (typeof dataUrl !== 'string') continue;
         const parsed = parseDataUrlImage(dataUrl);
         if (parsed) {
-          currentParts.push({
-            inlineData: {
-              mimeType: parsed.mimeType,
-              data: parsed.data,
-            },
+          images.push({
+            mimeType: parsed.mimeType,
+            data: parsed.data,
+            dataUrl,
           });
         }
       }
 
-      currentParts.push({
-        text: userText || 'Please look at the attached image(s) and respond naturally.',
-      });
+      const effectiveUserText =
+        userText || 'Please look at the attached image(s) and respond naturally.';
 
-      contents.push({
-        role: 'user',
-        parts: currentParts,
-      });
-
-      const chatTools = [{ functionDeclarations: [reportComplaintToMayankDeclaration] }];
-
-      const stream = await ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction,
-          tools: chatTools,
+      const activeUser = req.appUser;
+      const { reply, complaintLogged } = await streamChatReplyWithFallback({
+        systemInstruction,
+        history,
+        userText: effectiveUserText,
+        images,
+        complaintDeclaration: reportComplaintToMayankDeclaration,
+        onDelta: (chunkText) => {
+          writeEvent({ type: 'delta', text: chunkText });
+        },
+        onComplaint: async (payload) => {
+          if (!isDatabaseConfigured()) return false;
+          await createComplaint({
+            localUserId: activeUser.localUserId,
+            userName: activeUser.name,
+            companionId: companion.id,
+            summary: payload.summary,
+            userQuote: payload.userComplaintQuote,
+            assistantNote: payload.assistantNote,
+          });
+          writeEvent({ type: 'complaintLogged' });
+          return true;
         },
       });
 
-      let fullReply = '';
-      let complaintLogged = false;
-      let capturedFnCall: { id?: string; name?: string; args?: Record<string, unknown> } | null = null;
-      const capturedModelParts: Part[] = [];
-
-      for await (const chunk of stream) {
-        const chunkText = chunk.text ?? '';
-        if (chunkText) {
-          fullReply += chunkText;
-          writeEvent({ type: 'delta', text: chunkText });
-        }
-
-        const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
-        if (chunkParts.length > 0) {
-          capturedModelParts.push(...chunkParts);
-        }
-
-        const fnCall = chunk.functionCalls?.find(
-          (call) => call.name === 'reportComplaintToMayank',
-        );
-        if (fnCall) {
-          capturedFnCall = {
-            id: fnCall.id,
-            name: fnCall.name,
-            args: (fnCall.args ?? {}) as Record<string, unknown>,
-          };
-        }
-      }
-
-      if (capturedFnCall) {
-        const args = capturedFnCall.args ?? {};
-        const summary =
-          typeof args.summary === 'string' && args.summary.trim()
-            ? args.summary.trim()
-            : 'User issue escalated to Mayank';
-        const userQuote =
-          typeof args.userComplaintQuote === 'string' && args.userComplaintQuote.trim()
-            ? args.userComplaintQuote.trim()
-            : userText || 'See conversation context';
-        const assistantNote =
-          typeof args.assistantNote === 'string' && args.assistantNote.trim()
-            ? args.assistantNote.trim()
-            : `${companion.name} agreed to inform Mayank.`;
-
-        if (isDatabaseConfigured()) {
-          await createComplaint({
-            localUserId: req.appUser.localUserId,
-            userName: req.appUser.name,
-            companionId: companion.id,
-            summary,
-            userQuote,
-            assistantNote,
-          });
-          complaintLogged = true;
-          writeEvent({ type: 'complaintLogged' });
-        }
-
-        const previousContent: Content = {
-          role: 'model',
-          parts:
-            capturedModelParts.length > 0
-              ? capturedModelParts
-              : [
-                  {
-                    functionCall: {
-                      id: capturedFnCall.id,
-                      name: 'reportComplaintToMayank',
-                      args,
-                    },
-                  },
-                ],
-        };
-
-        const followUpStream = await ai.models.generateContentStream({
-          model: 'gemini-4-hydrogen',
-          contents: [
-            ...contents,
-            previousContent,
-            {
-              role: 'user',
-              parts: [
-                {
-                  functionResponse: {
-                    id: capturedFnCall.id,
-                    name: 'reportComplaintToMayank',
-                    response: {
-                      recorded: true,
-                      message:
-                        'Complaint acknowledged. Now give your warm, natural conversational reply to the user.',
-                    },
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            systemInstruction,
-            tools: chatTools,
-          },
-        });
-
-        for await (const chunk of followUpStream) {
-          const chunkText = chunk.text ?? '';
-          if (chunkText) {
-            fullReply += chunkText;
-            writeEvent({ type: 'delta', text: chunkText });
-          }
-        }
-      }
-
-      const finalText = fullReply.trim();
-      if (!finalText) {
-        writeEvent({
-          type: 'error',
-          error: 'Companion could not formulate a response right now. Please try again.',
-        });
-      } else {
-        writeEvent({
-          type: 'done',
-          reply: finalText,
-          companionId: companion.id,
-          complaintLogged,
-        });
-      }
+      writeEvent({
+        type: 'done',
+        reply,
+        companionId: companion.id,
+        complaintLogged,
+      });
       res.end();
     } catch (error: unknown) {
-      console.error('Gemini streaming chat failed:', error);
-      const msg =
-        error instanceof Error
-          ? error.message
-          : 'Failed to stream companion response';
-      writeEvent({ type: 'error', error: msg });
+      console.error('AI streaming chat failed across providers:', error);
+      const friendly = formatFriendlyAiError(error);
+      writeEvent({ type: 'error', error: friendly.message });
       res.end();
     }
   });
 
-  // Multi-Companion Group Chat Orchestrator
+  // Multi-Companion Group Chat Orchestrator with Automatic Groq Fallback
   app.post('/api/group-chat', requireUserSession, async (req: SessionRequest, res) => {
     try {
       if (!req.appUser) {
         return res.status(401).json({ error: 'Onboarding required' });
       }
-      if (!hasGeminiApiKey()) {
+      if (!hasAnyChatAiProvider()) {
         return res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured on the server.',
+          error:
+            'No AI provider key is configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY.',
         });
       }
 
@@ -1148,89 +975,39 @@ export function createApiApp(): express.Express {
         `6. Romantic/Flirt setting: ${req.appUser.romanticMode ? 'Warm/playful banter allowed respectfully if appropriate.' : 'Strictly friendly, platonic group banter only.'}`,
       ].join('\n');
 
-      const contents: Content[] = [];
-      if (Array.isArray(body.history)) {
-        for (const item of body.history.slice(-16)) {
-          if (!item || typeof item.content !== 'string' || !item.content.trim()) {
-            continue;
-          }
-          if (item.role === 'assistant' && item.companionId && VALID_COMPANIONS.has(item.companionId)) {
-            const speaker = getCompanionById(item.companionId).name;
-            contents.push({
-              role: 'model',
-              parts: [{ text: `[${speaker}]: ${item.content.slice(0, 2000)}` }],
-            });
-          } else {
-            contents.push({
-              role: 'user',
-              parts: [{ text: item.content.slice(0, 3000) }],
-            });
-          }
-        }
-      }
+      const history: ChatHistoryTurn[] = Array.isArray(body.history)
+        ? body.history
+            .slice(-16)
+            .filter((item) => Boolean(item && typeof item.content === 'string' && item.content.trim()))
+            .map((item) => {
+              if (item.role === 'assistant' && item.companionId && VALID_COMPANIONS.has(item.companionId)) {
+                const speaker = getCompanionById(item.companionId).name;
+                return {
+                  role: 'assistant' as const,
+                  content: `[${speaker}]: ${item.content.slice(0, 2000)}`,
+                };
+              }
+              return {
+                role: 'user' as const,
+                content: item.content.slice(0, 3000),
+              };
+            })
+        : [];
 
-      const currentParts: Part[] = [];
+      const images: InlineImageInput[] = [];
       for (const dataUrl of rawImages) {
         if (typeof dataUrl !== 'string') continue;
         const parsed = parseDataUrlImage(dataUrl);
         if (parsed) {
-          currentParts.push({
-            inlineData: {
-              mimeType: parsed.mimeType,
-              data: parsed.data,
-            },
+          images.push({
+            mimeType: parsed.mimeType,
+            data: parsed.data,
+            dataUrl,
           });
         }
       }
-      currentParts.push({
-        text: userText || 'Check out the image(s) I just shared in the group!',
-      });
-      contents.push({ role: 'user', parts: currentParts });
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction: groupSystemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              replies: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    companionId: {
-                      type: Type.STRING,
-                      description: `Must be one of: ${memberIds.join(', ')}`,
-                    },
-                    content: {
-                      type: Type.STRING,
-                      description: 'Conversational message from this companion.',
-                    },
-                  },
-                  required: ['companionId', 'content'],
-                },
-              },
-              complaintEscalation: {
-                type: Type.OBJECT,
-                nullable: true,
-                properties: {
-                  companionId: { type: Type.STRING },
-                  summary: { type: Type.STRING },
-                  userComplaintQuote: { type: Type.STRING },
-                  assistantNote: { type: Type.STRING },
-                },
-              },
-            },
-            required: ['replies'],
-          },
-        },
-      });
-
-      const rawJson = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawJson) as {
+      const parsed = await generateStructuredJsonWithFallback<{
         replies?: Array<{ companionId?: string; content?: string }>;
         complaintEscalation?: {
           companionId?: string;
@@ -1238,7 +1015,50 @@ export function createApiApp(): express.Express {
           userComplaintQuote?: string;
           assistantNote?: string;
         } | null;
-      };
+      }>({
+        systemInstruction: groupSystemInstruction,
+        history,
+        userText: userText || 'Check out the image(s) I just shared in the group!',
+        images,
+        geminiResponseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            replies: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  companionId: {
+                    type: Type.STRING,
+                    description: `Must be one of: ${memberIds.join(', ')}`,
+                  },
+                  content: {
+                    type: Type.STRING,
+                    description: 'Conversational message from this companion.',
+                  },
+                },
+                required: ['companionId', 'content'],
+              },
+            },
+            complaintEscalation: {
+              type: Type.OBJECT,
+              nullable: true,
+              properties: {
+                companionId: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                userComplaintQuote: { type: Type.STRING },
+                assistantNote: { type: Type.STRING },
+              },
+            },
+          },
+          required: ['replies'],
+        },
+        groqJsonContractHint: [
+          'Respond strictly with valid JSON matching this structure (no markdown or extra text):',
+          `{"replies":[{"companionId":"one of: ${memberIds.join(', ')}","content":"message"}],"complaintEscalation":null}`,
+          'Only set complaintEscalation to {"companionId":"...","summary":"...","userComplaintQuote":"...","assistantNote":"..."} if the user explicitly escalated a complaint to Mayank.',
+        ].join('\n'),
+      });
 
       const memberSet = new Set<string>(memberIds);
       const validReplies = (parsed.replies ?? [])
@@ -1293,14 +1113,13 @@ export function createApiApp(): express.Express {
         complaintLogged,
       });
     } catch (error: unknown) {
-      console.error('Group chat generation failed:', error);
-      const msg =
-        error instanceof Error ? error.message : 'Failed to generate group response';
-      res.status(500).json({ error: msg });
+      console.error('Group chat generation failed across providers:', error);
+      const friendly = formatFriendlyAiError(error);
+      res.status(friendly.status).json({ error: friendly.message });
     }
   });
 
-  // Voice Note Audio Transcription (gemini-3.5-transcribe)
+  // Voice Note Audio Transcription (gemini-3.5-transcribe on v1beta + lite fallback)
   app.post('/api/voice-note/transcribe', requireUserSession, async (req: SessionRequest, res) => {
     try {
       if (!req.appUser) {
@@ -1321,24 +1140,52 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Unsupported or oversized audio recording' });
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: parsed.mimeType,
-                data: parsed.data,
-              },
-            },
-            {
-              text: 'Transcribe this voice message accurately in the speaker’s language (Roman-script Hinglish if Hinglish, Devanagari if pure Hindi, or English/Punjabi). Output only the spoken transcript text with no prefixes or quotes.',
-            },
-          ],
-        },
-      });
+      const promptText =
+        'Transcribe this voice message accurately in the speaker’s language (Roman-script Hinglish if Hinglish, Devanagari if pure Hindi, or English/Punjabi). Output only the spoken transcript text with no prefixes or quotes.';
 
-      const transcript = (response.text ?? '').trim();
+      let transcript = '';
+      try {
+        const interaction = await audioAi.interactions.create(
+          {
+            model: 'gemini-3.5-transcribe',
+            input: [
+              {
+                type: 'audio',
+                data: parsed.data,
+                mime_type: parsed.mimeType,
+              },
+              {
+                type: 'text',
+                text: promptText,
+              },
+            ],
+            store: false,
+          },
+          { signal: AbortSignal.timeout(10_000) },
+        );
+        transcript = (interaction.output_text ?? '').trim();
+      } catch (transcribeErr) {
+        console.warn('v1beta gemini-3.5-transcribe failed, falling back to lite multimodal:', transcribeErr);
+        const fallbackResp = await ai.models.generateContent({
+          model: GEMINI_FALLBACK_MODEL,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: parsed.mimeType,
+                  data: parsed.data,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+          config: {
+            abortSignal: AbortSignal.timeout(15_000),
+          },
+        });
+        transcript = (fallbackResp.text ?? '').trim();
+      }
+
       if (!transcript) {
         return res.status(422).json({
           error: 'Could not hear clear speech in the voice note. Please try speaking closer to the mic.',
@@ -1348,21 +1195,21 @@ export function createApiApp(): express.Express {
       res.json({ transcript });
     } catch (error: unknown) {
       console.error('Voice note transcription failed:', error);
-      const msg =
-        error instanceof Error ? error.message : 'Voice note transcription failed';
-      res.status(500).json({ error: msg });
+      const friendly = formatFriendlyAiError(error);
+      res.status(friendly.status).json({ error: friendly.message });
     }
   });
 
-  // Interactive Games Engine (Truth or Dare, Trivia Quiz, Rapid Fire)
+  // Interactive Games Engine (Truth or Dare, Trivia Quiz, Rapid Fire) with Groq Fallback
   app.post('/api/games/turn', requireUserSession, async (req: SessionRequest, res) => {
     try {
       if (!req.appUser) {
         return res.status(401).json({ error: 'Onboarding required' });
       }
-      if (!hasGeminiApiKey()) {
+      if (!hasAnyChatAiProvider()) {
         return res.status(503).json({
-          error: 'GEMINI_API_KEY is not configured on the server.',
+          error:
+            'No AI provider key is configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY.',
         });
       }
 
@@ -1481,77 +1328,67 @@ export function createApiApp(): express.Express {
         'Keep "message" concise (2-4 crisp sentences, no markdown formatting).',
       ].join('\n');
 
-      const contents: Content[] = [];
-      if (Array.isArray(body.history)) {
-        for (const item of body.history.slice(-10)) {
-          if (!item || typeof item.content !== 'string' || !item.content.trim()) continue;
-          contents.push({
-            role: item.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: item.content.slice(0, 1500) }],
-          });
-        }
-      }
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            text:
-              userAction ||
-              `Start round ${roundNumber} of ${gameType.replace(/_/g, ' ')}!`,
-          },
-        ],
-      });
+      const history: ChatHistoryTurn[] = Array.isArray(body.history)
+        ? body.history
+            .slice(-10)
+            .filter((item) => Boolean(item && typeof item.content === 'string' && item.content.trim()))
+            .map((item) => ({
+              role: item.role === 'assistant' ? 'assistant' : 'user',
+              content: item.content.slice(0, 1500),
+            }))
+        : [];
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              companionId: {
-                type: Type.STRING,
-                description: `Must be one of: ${activeMemberIds.join(', ')}`,
-              },
-              promptTitle: {
-                type: Type.STRING,
-                description: 'Short card header, e.g. "Round 1 · Trivia" or "Dare Challenge".',
-              },
-              message: {
-                type: Type.STRING,
-                description: 'Companion reaction and question/prompt text.',
-              },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: '4 options for trivia, 2 options for rapid_fire, empty for truth_or_dare.',
-              },
-              correctOptionIndex: {
-                type: Type.INTEGER,
-                nullable: true,
-                description: '0-3 index for trivia; null otherwise.',
-              },
-              actionButtons: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Action buttons for truth_or_dare; empty otherwise.',
-              },
-            },
-            required: ['companionId', 'promptTitle', 'message', 'options', 'actionButtons'],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = await generateStructuredJsonWithFallback<{
         companionId?: string;
         promptTitle?: string;
         message?: string;
         options?: string[];
         correctOptionIndex?: number | null;
         actionButtons?: string[];
-      };
+      }>({
+        systemInstruction,
+        history,
+        userText:
+          userAction ||
+          `Start round ${roundNumber} of ${gameType.replace(/_/g, ' ')}!`,
+        geminiResponseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            companionId: {
+              type: Type.STRING,
+              description: `Must be one of: ${activeMemberIds.join(', ')}`,
+            },
+            promptTitle: {
+              type: Type.STRING,
+              description: 'Short card header, e.g. "Round 1 · Trivia" or "Dare Challenge".',
+            },
+            message: {
+              type: Type.STRING,
+              description: 'Companion reaction and question/prompt text.',
+            },
+            options: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: '4 options for trivia, 2 options for rapid_fire, empty for truth_or_dare.',
+            },
+            correctOptionIndex: {
+              type: Type.INTEGER,
+              nullable: true,
+              description: '0-3 index for trivia; null otherwise.',
+            },
+            actionButtons: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: 'Action buttons for truth_or_dare; empty otherwise.',
+            },
+          },
+          required: ['companionId', 'promptTitle', 'message', 'options', 'actionButtons'],
+        },
+        groqJsonContractHint: [
+          'Respond strictly with valid JSON matching this schema (no markdown or extra text):',
+          `{"companionId":"one of: ${activeMemberIds.join(', ')}","promptTitle":"Round ${roundNumber}","message":"...","options":[],"correctOptionIndex":null,"actionButtons":[]}`,
+        ].join('\n'),
+      });
 
       const memberSet = new Set<string>(activeMemberIds);
       const hostCompanionId: CompanionId =
@@ -1601,10 +1438,9 @@ export function createApiApp(): express.Express {
         gameMeta,
       });
     } catch (error: unknown) {
-      console.error('Game turn generation failed:', error);
-      const msg =
-        error instanceof Error ? error.message : 'Failed to run game turn';
-      res.status(500).json({ error: msg });
+      console.error('Game turn generation failed across providers:', error);
+      const friendly = formatFriendlyAiError(error);
+      res.status(friendly.status).json({ error: friendly.message });
     }
   });
 
